@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>6×6オセロ完全解析ソルバー</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#f4f6f7;color:#17202a;margin:0;padding:16px}main{max-width:700px;margin:auto}h1{font-size:1.35rem}.box{background:white;border:1px solid #d7dde3;border-radius:12px;padding:14px;margin:12px 0}.board{display:grid;grid-template-columns:repeat(6,1fr);gap:3px;max-width:420px;background:#175b35;padding:5px;border-radius:8px}.sq{aspect-ratio:1;background:#26844b;border:0;border-radius:3px;font-size:clamp(27px,7vw,46px);padding:0;color:white}.black{color:#111;text-shadow:0 0 2px white}.white{color:white;text-shadow:0 0 2px #222}button,select{font:inherit;padding:9px 12px;border:1px solid #aab4bf;border-radius:8px;background:white}.primary{background:#145c35;color:white}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.small{font-size:.9rem;color:#586575;line-height:1.5}progress{width:100%;height:18px}table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{border:1px solid #ccd2d8;padding:7px;text-align:center}#status{white-space:pre-wrap;line-height:1.5}
+</style>
+<main>
+<h1>6×6オセロ・完全解析ソルバー</h1>
+<p>今回の対局局面を初期設定しています。盤面をタップすると編集できます。最善手解析は終局まで読み切る探索です。局面によっては時間がかかります。</p>
+<section class="box">
+<strong>盤面（今回の履歴から復元）</strong><div id="board" class="board"></div><p id="counts"></p>
+<div class="row"><label>手番 <select id="turn"><option value="1">黒</option><option value="-1">白</option></select></label><button id="reset">今回の局面に戻す</button><button id="clear">空盤にする</button></div>
+<p class="small">マスをタップすると「空→黒→白→空」と変わります。</p>
+</section>
+<section class="box"><div class="row"><button class="primary" id="solve">最善手を解析</button><button id="stop" disabled>停止</button></div><p id="status">未解析です。</p><progress id="progress" max="100" value="0"></progress><div id="results"></div></section>
+<section class="box small"><b>評価の読み方</b><br>スコアは終局時の「黒の石数−白の石数」です。プラスなら黒、マイナスなら白、0なら引き分けです。途中で時間切れ・停止した場合、結果を完全解析とは表示しません。</section>
+</main>
+<script type="text/worker" id="solver-worker">
+"use strict";
+const FULL=(1n<<36n)-1n;
+const BIT=[];for(let i=0;i<36;i++)BIT.push(1n<<BigInt(i));
+const BIT_INDEX=new Map(BIT.map((b,i)=>[b,i]));
+const RAYS=[];
+for(let r=0;r<6;r++)for(let c=0;c<6;c++){const rays=[];for(const d of [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[-1,1],[1,-1],[1,1]]){const ray=[];let y=r+d[0],x=c+d[1];while(y>=0&&y<6&&x>=0&&x<6){ray.push(y*6+x);y+=d[0];x+=d[1]}rays.push(ray)}RAYS.push(rays)}
+const POP12=new Uint8Array(4096);for(let i=1;i<4096;i++)POP12[i]=POP12[i>>1]+(i&1);
+function pop(x){return POP12[Number(x&4095n)]+POP12[Number((x>>12n)&4095n)]+POP12[Number(x>>24n)]}
+function flipsFor(me,opp,sq){let all=0n;for(const ray of RAYS[sq]){let line=0n;for(const i of ray){const b=BIT[i];if(opp&b){line|=b;continue}if((me&b)&&line)all|=line;break}}return all}
+function genMoves(me,opp){const out=[];let e=FULL&~(me|opp);while(e){const lsb=e&-e;e^=lsb;const sq=BIT_INDEX.get(lsb);const f=flipsFor(me,opp,sq);if(f)out.push({sq:sq,f:f})}return out}
+function countMoves(me,opp){let n=0,e=FULL&~(me|opp);while(e){const lsb=e&-e;e^=lsb;if(flipsFor(me,opp,BIT_INDEX.get(lsb)))n++}return n}
+function isCorner(sq){return sq===0||sq===5||sq===30||sq===35}
+const INF=100;
+let tt,nodes,deadline,progressCb;
+function negamax(me,opp,alpha,beta,passed){
+ nodes++;
+ if((nodes&1048575)===0){if(Date.now()>deadline)throw new Error("TIME");if(progressCb)progressCb(nodes)}
+ const key=(me<<37n)|(opp<<1n)|(passed?1n:0n);
+ const hit=tt.get(key);
+ if(hit!==undefined){
+  const flag=hit&3,val=(hit>>2)-36;
+  if(flag===0)return val;
+  if(flag===1){if(val>=beta)return val;if(val>alpha)alpha=val}
+  else{if(val<=alpha)return val;if(val<beta)beta=val}
+  if(alpha>=beta)return val;
+ }
+ const alpha0=alpha,beta0=beta;
+ const ms=genMoves(me,opp);
+ if(!ms.length){
+  if(passed)return pop(me)-pop(opp);
+  return -negamax(opp,me,-beta,-alpha,true);
+ }
+ const empty=36-pop(me|opp);
+ for(const m of ms){
+  m.nm=me|BIT[m.sq]|m.f;m.no=opp&~m.f;
+  m.ord=isCorner(m.sq)?-100:(empty>8&&ms.length>1?countMoves(m.no,m.nm):0);
+ }
+ ms.sort((a,b)=>a.ord-b.ord);
+ let best=-INF,first=true;
+ for(const m of ms){
+  let v;
+  if(first){v=-negamax(m.no,m.nm,-beta,-alpha,false);first=false}
+  else{
+   v=-negamax(m.no,m.nm,-alpha-1,-alpha,false);
+   if(v>alpha&&v<beta)v=-negamax(m.no,m.nm,-beta,-alpha,false);
+  }
+  if(v>best)best=v;
+  if(v>alpha)alpha=v;
+  if(alpha>=beta)break;
+ }
+ const flag=best<=alpha0?2:(best>=beta0?1:0);
+ tt.set(key,((best+36)<<2)|flag);
+ return best;
+}
+self.onmessage=function(ev){
+ const d=ev.data,b=BigInt(d.b),w=BigInt(d.w),t=d.t;
+ tt=new Map();nodes=0;deadline=Date.now()+30*60*1000;
+ const me=t===1?b:w,opp=t===1?w:b;
+ const empty=36-pop(me|opp);
+ const t0=Date.now();
+ try{
+  const ms=genMoves(me,opp);
+  if(!ms.length){
+   if(!genMoves(opp,me).length){
+    self.postMessage({type:"done",kind:"terminal",blackBest:pop(b)-pop(w),nodes:0,empty:empty,elapsed:0});
+    return;
+   }
+   progressCb=function(n){self.postMessage({type:"progress",done:0,total:1,nodes:n,empty:empty})};
+   const v=-negamax(opp,me,-INF,INF,true);
+   self.postMessage({type:"done",kind:"pass",blackBest:t===1?v:-v,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
+   return;
+  }
+  for(const m of ms){m.nm=me|BIT[m.sq]|m.f;m.no=opp&~m.f;m.ord=isCorner(m.sq)?-100:countMoves(m.no,m.nm)}
+  ms.sort((a,b2)=>a.ord-b2.ord);
+  const results=[];
+  for(let k=0;k<ms.length;k++){
+   const m=ms[k];
+   progressCb=function(n){self.postMessage({type:"progress",done:k,total:ms.length,nodes:n,empty:empty})};
+   const score=-negamax(m.no,m.nm,-INF,INF,false);
+   results.push({sq:m.sq,n:pop(m.f),score:score});
+   self.postMessage({type:"progress",done:k+1,total:ms.length,nodes:nodes,empty:empty});
+  }
+  results.sort((a,b2)=>b2.score-a.score);
+  const best=results[0].score;
+  self.postMessage({type:"done",kind:"moves",results:results,best:best,blackBest:t===1?best:-best,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
+ }catch(e){
+  self.postMessage({type:"error",message:e.message,nodes:nodes,empty:empty});
+ }
+};
+</script>
+<script>
+"use strict";
+const FULL=(1n<<36n)-1n, bit=i=>1n<<BigInt(i);
+function pop(x){let n=0;while(x){x&=x-1n;n++}return n}
+function sqIndex(s){return "123456".indexOf(s[1])*6+"ABCDEF".indexOf(s[0])}
+function initial(){let b=0n,w=0n;for(const s of ["E1","B3","B4","D5","E6"])b|=bit(sqIndex(s));for(const s of ["C1","C2","C3","C4","D2","D3","D4","E3","E4","C5","B6"])w|=bit(sqIndex(s));return {b,w,t:1}}
+function label(i){return "ABCDEF"[i%6]+(1+(i/6|0))}
+let pos=initial(),worker=null,workerUrl=null,limitTimer=null;
+const board=document.getElementById("board");
+const statusEl=document.getElementById("status"),progressEl=document.getElementById("progress"),resultsEl=document.getElementById("results");
+function render(){board.innerHTML="";for(let i=0;i<36;i++){let e=document.createElement("button");e.className="sq";if(pos.b&bit(i)){e.textContent="●";e.classList.add("black")}else if(pos.w&bit(i)){e.textContent="●";e.classList.add("white")}e.title=label(i);e.onclick=()=>{if(worker)return;if(pos.b&bit(i)){pos.b&=~bit(i);pos.w|=bit(i)}else if(pos.w&bit(i)){pos.w&=~bit(i)}else pos.b|=bit(i);render()};board.append(e)}document.getElementById("counts").textContent=`黒 ${pop(pos.b)}枚／白 ${pop(pos.w)}枚／空き ${36-pop(pos.b|pos.w)}マス`;document.getElementById("turn").value=pos.t}
+document.getElementById("turn").onchange=e=>{pos.t=+e.target.value;render()};
+document.getElementById("reset").onclick=()=>{if(worker)return;pos=initial();resultsEl.innerHTML="";statusEl.textContent="今回の局面に戻しました。";render()};
+document.getElementById("clear").onclick=()=>{if(worker)return;pos={b:0n,w:0n,t:1};resultsEl.innerHTML="";render()};
+function finish(){if(worker){worker.terminate();worker=null}if(limitTimer){clearTimeout(limitTimer);limitTimer=null}document.getElementById("solve").disabled=false;document.getElementById("stop").disabled=true}
+document.getElementById("stop").onclick=()=>{if(!worker)return;finish();statusEl.textContent="解析を停止しました。結果は未確定です。"};
+function fmtSec(ms){return (ms/1000).toFixed(1)+"秒"}
+function solve(){
+ if(worker)return;
+ resultsEl.innerHTML="";progressEl.value=0;
+ document.getElementById("solve").disabled=true;document.getElementById("stop").disabled=false;
+ statusEl.textContent="解析中…";
+ if(!workerUrl)workerUrl=URL.createObjectURL(new Blob([document.getElementById("solver-worker").textContent],{type:"text/javascript"}));
+ worker=new Worker(workerUrl);
+ const t=pos.t;
+ limitTimer=setTimeout(()=>{if(worker){finish();statusEl.textContent="30分の制限時間に達しました。結果は未確定です。"}},30*60*1000+5000);
+ worker.onmessage=ev=>{
+  const d=ev.data;
+  if(d.type==="progress"){
+   progressEl.value=d.total?d.done/d.total*100:0;
+   statusEl.textContent=`解析中 ${d.done}/${d.total} 手\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}`;
+   return;
+  }
+  finish();
+  if(d.type==="error"){
+   statusEl.textContent=d.message==="TIME"?"30分の制限時間に達しました。結果は未確定です。":"解析中にエラーが発生しました。結果は未確定です。";
+   return;
+  }
+  const blackBest=d.blackBest;
+  const valueText=`<p>最終理論値（黒−白）：<b>${blackBest>0?"+":""}${blackBest}</b></p>`;
+  if(d.kind==="terminal"){
+   resultsEl.innerHTML=`<h3>終局しています</h3><p>両者とも合法手がありません。</p>${valueText}`;
+  }else if(d.kind==="pass"){
+   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：パス</b>（この手番に合法手がありません）</p>${valueText}`;
+  }else{
+   const best=d.best;
+   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：${d.results.filter(x=>x.score===best).map(x=>label(x.sq)).join("・")}</b></p>${valueText}<table><tr><th>着手</th><th>反転枚数</th><th>最終スコア<br>黒−白</th></tr>${d.results.map(x=>`<tr><td>${label(x.sq)}</td><td>${x.n}</td><td>${t===1?x.score:-x.score}</td></tr>`).join("")}</table>`;
+  }
+  progressEl.value=100;
+  statusEl.textContent=`完全解析完了\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}\n黒視点の理論値：${blackBest}\n所要時間：${fmtSec(d.elapsed)}`;
+ };
+ worker.onerror=()=>{finish();statusEl.textContent="解析中にエラーが発生しました。結果は未確定です。"};
+ worker.postMessage({b:pos.b.toString(),w:pos.w.toString(),t:pos.t});
+}
+document.getElementById("solve").onclick=solve;render();
+</script></html>
