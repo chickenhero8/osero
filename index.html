@@ -70,6 +70,28 @@ function negamax(me,opp,alpha,beta,passed){
  tt.set(key,((best+36)<<2)|flag);
  return best;
 }
+function principalVariation(b,w,t){
+ const pv=[];let me=t===1?b:w,opp=t===1?w:b,turn=t,passed=false;
+ while(true){
+  const ms=genMoves(me,opp);
+  if(!ms.length){
+   if(passed)break;
+   pv.push({t:turn,sq:-1});
+   const tmp=me;me=opp;opp=tmp;turn=-turn;passed=true;continue;
+  }
+  passed=false;
+  for(const m of ms){m.nm=me|BIT[m.sq]|m.f;m.no=opp&~m.f;m.ord=isCorner(m.sq)?-100:countMoves(m.no,m.nm)}
+  ms.sort((a,b2)=>a.ord-b2.ord);
+  let best=-INF,bestMove=null;
+  for(const m of ms){
+   const v=-negamax(m.no,m.nm,-INF,INF,false);
+   if(v>best){best=v;bestMove=m}
+  }
+  pv.push({t:turn,sq:bestMove.sq});
+  me=bestMove.no;opp=bestMove.nm;turn=-turn;
+ }
+ return pv;
+}
 self.onmessage=function(ev){
  const d=ev.data,b=BigInt(d.b),w=BigInt(d.w),t=d.t;
  tt=new Map();nodes=0;deadline=Date.now()+30*60*1000;
@@ -85,7 +107,9 @@ self.onmessage=function(ev){
    }
    progressCb=function(n){self.postMessage({type:"progress",done:0,total:1,nodes:n,empty:empty})};
    const v=-negamax(opp,me,-INF,INF,true);
-   self.postMessage({type:"done",kind:"pass",blackBest:t===1?v:-v,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
+   progressCb=function(n){self.postMessage({type:"progress",phase:"pv",nodes:n,empty:empty})};
+   const pv=principalVariation(b,w,t);
+   self.postMessage({type:"done",kind:"pass",blackBest:t===1?v:-v,pv:pv,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
    return;
   }
   for(const m of ms){m.nm=me|BIT[m.sq]|m.f;m.no=opp&~m.f;m.ord=isCorner(m.sq)?-100:countMoves(m.no,m.nm)}
@@ -100,7 +124,9 @@ self.onmessage=function(ev){
   }
   results.sort((a,b2)=>b2.score-a.score);
   const best=results[0].score;
-  self.postMessage({type:"done",kind:"moves",results:results,best:best,blackBest:t===1?best:-best,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
+  progressCb=function(n){self.postMessage({type:"progress",phase:"pv",nodes:n,empty:empty})};
+  const pv=principalVariation(b,w,t);
+  self.postMessage({type:"done",kind:"moves",results:results,best:best,blackBest:t===1?best:-best,pv:pv,nodes:nodes,empty:empty,elapsed:Date.now()-t0});
  }catch(e){
   self.postMessage({type:"error",message:e.message,nodes:nodes,empty:empty});
  }
@@ -123,6 +149,17 @@ document.getElementById("clear").onclick=()=>{if(worker)return;pos={b:0n,w:0n,t:
 function finish(){if(worker){worker.terminate();worker=null}if(limitTimer){clearTimeout(limitTimer);limitTimer=null}document.getElementById("solve").disabled=false;document.getElementById("stop").disabled=true}
 document.getElementById("stop").onclick=()=>{if(!worker)return;finish();statusEl.textContent="解析を停止しました。結果は未確定です。"};
 function fmtSec(ms){return (ms/1000).toFixed(1)+"秒"}
+function pvHtml(pv){
+ if(!pv||!pv.length)return "";
+ let rows="",n=1;
+ for(let i=0;i<pv.length;){
+  let black="…",white="";
+  if(pv[i].t===1){black=pv[i].sq<0?"パス":label(pv[i].sq);i++}
+  if(i<pv.length&&pv[i].t===-1){white=pv[i].sq<0?"パス":label(pv[i].sq);i++}
+  rows+=`<tr><td>${n++}</td><td>${black}</td><td>${white}</td></tr>`;
+ }
+ return `<h3>完全解析までの最善手順</h3><p class="small">両者最善を尽くした場合の終局までの進行です。</p><table><tr><th>手数</th><th>黒</th><th>白</th></tr>${rows}</table>`;
+}
 function solve(){
  if(worker)return;
  resultsEl.innerHTML="";progressEl.value=0;
@@ -135,8 +172,13 @@ function solve(){
  worker.onmessage=ev=>{
   const d=ev.data;
   if(d.type==="progress"){
-   progressEl.value=d.total?d.done/d.total*100:0;
-   statusEl.textContent=`解析中 ${d.done}/${d.total} 手\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}`;
+   if(d.phase==="pv"){
+    progressEl.value=100;
+    statusEl.textContent=`最善手順を復元中…\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}`;
+   }else{
+    progressEl.value=d.total?d.done/d.total*100:0;
+    statusEl.textContent=`解析中 ${d.done}/${d.total} 手\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}`;
+   }
    return;
   }
   finish();
@@ -149,10 +191,10 @@ function solve(){
   if(d.kind==="terminal"){
    resultsEl.innerHTML=`<h3>終局しています</h3><p>両者とも合法手がありません。</p>${valueText}`;
   }else if(d.kind==="pass"){
-   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：パス</b>（この手番に合法手がありません）</p>${valueText}`;
+   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：パス</b>（この手番に合法手がありません）</p>${valueText}${pvHtml(d.pv)}`;
   }else{
    const best=d.best;
-   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：${d.results.filter(x=>x.score===best).map(x=>label(x.sq)).join("・")}</b></p>${valueText}<table><tr><th>着手</th><th>反転枚数</th><th>最終スコア<br>黒−白</th></tr>${d.results.map(x=>`<tr><td>${label(x.sq)}</td><td>${x.n}</td><td>${t===1?x.score:-x.score}</td></tr>`).join("")}</table>`;
+   resultsEl.innerHTML=`<h3>完全解析結果</h3><p><b>最善手：${d.results.filter(x=>x.score===best).map(x=>label(x.sq)).join("・")}</b></p>${valueText}<table><tr><th>着手</th><th>反転枚数</th><th>最終スコア<br>黒−白</th></tr>${d.results.map(x=>`<tr><td>${label(x.sq)}</td><td>${x.n}</td><td>${t===1?x.score:-x.score}</td></tr>`).join("")}</table>${pvHtml(d.pv)}`;
   }
   progressEl.value=100;
   statusEl.textContent=`完全解析完了\n探索局面数：${d.nodes.toLocaleString()}\n空きマス：${d.empty}\n黒視点の理論値：${blackBest}\n所要時間：${fmtSec(d.elapsed)}`;
